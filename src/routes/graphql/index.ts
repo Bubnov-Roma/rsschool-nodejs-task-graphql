@@ -11,58 +11,87 @@ import {
   GraphQLResolveInfo,
   GraphQLInputObjectType,
   GraphQLSchema,
-  graphql,
+  DocumentNode,
+  validate,
+  parse,
+  execute,
 } from 'graphql';
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, User, Profile, Post, MemberType } from '@prisma/client';
 import { UUIDType } from './types/uuid.js';
-import { parseResolveInfo } from 'graphql-parse-resolve-info';
+import { parseResolveInfo, ResolveTree } from 'graphql-parse-resolve-info';
 import DataLoader from 'dataloader';
 import depthLimit from 'graphql-depth-limit';
 
 type Context = {
   prisma: PrismaClient;
   loaders: {
-    subscribedToLoader: DataLoader<string, unknown[]>;
-    userSubscribedToLoader: DataLoader<string, unknown[]>;
+    subscribedToLoader: DataLoader<string, User[]>;
+    userSubscribedToLoader: DataLoader<string, User[]>;
   };
 };
 
-async function batchSubscribedTo(prisma: PrismaClient, keys: readonly string[]) {
+type UserWithRelations = User & {
+  subscribedToUser?: User[];
+  userSubscribedTo?: User[];
+  profile?: Profile | null;
+  posts?: Post[];
+};
+
+type ProfileWithRelations = Profile & {
+  memberType?: MemberType;
+  user?: User;
+};
+
+type PostWithRelations = Post & {
+  author?: User;
+};
+
+async function batchSubscribedTo(
+  prisma: PrismaClient,
+  keys: readonly string[],
+): Promise<User[][]> {
+  const ids = Array.from(keys);
   const relations = await prisma.subscribersOnAuthors.findMany({
-    where: { subscriberId: { in: Array.from(keys) } },
+    where: { subscriberId: { in: ids } },
     include: { author: true },
   });
 
-  const map = new Map<string, unknown[]>();
-  for (const key of keys) {
+  const map = new Map<string, User[]>();
+  for (const key of ids) {
     map.set(key, []);
   }
   for (const relation of relations) {
-    map.get(relation.subscriberId)!.push(relation.author);
+    const arr = map.get(relation.subscriberId);
+    if (arr) arr.push(relation.author);
   }
-  return Array.from(keys).map((key) => map.get(key)!);
+  return ids.map((key) => map.get(key) ?? []);
 }
 
-async function batchUserSubscribedTo(prisma: PrismaClient, keys: readonly string[]) {
+async function batchUserSubscribedTo(
+  prisma: PrismaClient,
+  keys: readonly string[],
+): Promise<User[][]> {
+  const ids = Array.from(keys);
   const relations = await prisma.subscribersOnAuthors.findMany({
-    where: { authorId: { in: Array.from(keys) } },
+    where: { authorId: { in: ids } },
     include: { subscriber: true },
   });
 
-  const map = new Map<string, unknown[]>();
-  for (const key of keys) {
+  const map = new Map<string, User[]>();
+  for (const key of ids) {
     map.set(key, []);
   }
   for (const relation of relations) {
-    map.get(relation.authorId)!.push(relation.subscriber);
+    const arr = map.get(relation.authorId);
+    if (arr) arr.push(relation.subscriber);
   }
-  return Array.from(keys).map((key) => map.get(key)!);
+  return ids.map((key) => map.get(key) ?? []);
 }
 
 const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
   const { prisma } = fastify;
 
-  const MemberType = new GraphQLObjectType({
+  const MemberTypeSchema = new GraphQLObjectType({
     name: 'Member',
     fields: {
       id: { type: new GraphQLNonNull(UUIDType) },
@@ -71,43 +100,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     },
   });
 
-  const UserType = new GraphQLObjectType({
-    name: 'User',
-    fields: () => ({
-      id: { type: new GraphQLNonNull(UUIDType) },
-      name: { type: new GraphQLNonNull(GraphQLString) },
-      balance: { type: new GraphQLNonNull(GraphQLFloat) },
-      profile: { type: ProfileType },
-      posts: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(PostType))) },
-      subscribedToUser: {
-        type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
-        resolve: async (parent, _args, context: Context, _info: GraphQLResolveInfo) => {
-          if (parent.subscribedToUser) return parent.subscribedToUser;
-          return context.loaders.subscribedToLoader.load(parent.id);
-        },
-      },
-      userSubscribedTo: {
-        type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
-        resolve: async (parent, _args, context: Context, _info: GraphQLResolveInfo) => {
-          if (parent.subscribedToUser) return parent.subscribedToUser;
-          return context.loaders.userSubscribedToLoader.load(parent.id);
-        },
-      },
-    }),
-  });
-
-  const ProfileType = new GraphQLObjectType({
-    name: 'Profile',
-    fields: {
-      id: { type: new GraphQLNonNull(UUIDType) },
-      isMale: { type: new GraphQLNonNull(GraphQLBoolean) },
-      yearOfBirth: { type: new GraphQLNonNull(GraphQLInt) },
-      MemberType: { type: MemberType },
-      user: { type: UserType },
-    },
-  });
-
-  const PostType = new GraphQLObjectType({
+  const PostType: GraphQLObjectType = new GraphQLObjectType({
     name: 'Post',
     fields: () => ({
       id: { type: new GraphQLNonNull(UUIDType) },
@@ -117,7 +110,43 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     }),
   });
 
-  const CreateUserInput = new GraphQLInputObjectType({
+  const ProfileType: GraphQLObjectType = new GraphQLObjectType({
+    name: 'Profile',
+    fields: () => ({
+      id: { type: new GraphQLNonNull(UUIDType) },
+      isMale: { type: new GraphQLNonNull(GraphQLBoolean) },
+      yearOfBirth: { type: new GraphQLNonNull(GraphQLInt) },
+      memberType: { type: MemberTypeSchema },
+      user: { type: UserType },
+    }),
+  });
+
+  const UserType: GraphQLObjectType = new GraphQLObjectType({
+    name: 'User',
+    fields: () => ({
+      id: { type: new GraphQLNonNull(UUIDType) },
+      name: { type: new GraphQLNonNull(GraphQLString) },
+      balance: { type: new GraphQLNonNull(GraphQLFloat) },
+      profile: { type: ProfileType },
+      posts: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(PostType))) },
+      userSubscribedTo: {
+        type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
+        resolve: async (parent: UserWithRelations, _args: unknown, context: Context) => {
+          if (parent.userSubscribedTo) return parent.userSubscribedTo;
+          return context.loaders.subscribedToLoader.load(parent.id);
+        },
+      },
+      subscribedToUser: {
+        type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
+        resolve: async (parent: UserWithRelations, _args: unknown, context: Context) => {
+          if (parent.subscribedToUser) return parent.subscribedToUser;
+          return context.loaders.userSubscribedToLoader.load(parent.id);
+        },
+      },
+    }),
+  });
+
+  const CreateUserInput: GraphQLInputObjectType = new GraphQLInputObjectType({
     name: 'CreateUserInput',
     fields: {
       name: { type: new GraphQLNonNull(GraphQLString) },
@@ -125,7 +154,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     },
   });
 
-  const ChangeUserInput = new GraphQLInputObjectType({
+  const ChangeUserInput: GraphQLInputObjectType = new GraphQLInputObjectType({
     name: 'ChangeUserInput',
     fields: {
       name: { type: GraphQLString },
@@ -133,7 +162,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     },
   });
 
-  const CreateProfileInput = new GraphQLInputObjectType({
+  const CreateProfileInput: GraphQLInputObjectType = new GraphQLInputObjectType({
     name: 'CreateProfileInput',
     fields: {
       isMale: { type: new GraphQLNonNull(GraphQLBoolean) },
@@ -143,7 +172,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     },
   });
 
-  const ChangeProfileInput = new GraphQLInputObjectType({
+  const ChangeProfileInput: GraphQLInputObjectType = new GraphQLInputObjectType({
     name: 'ChangeProfileInput',
     fields: {
       isMale: { type: GraphQLBoolean },
@@ -152,7 +181,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     },
   });
 
-  const CreatePostInput = new GraphQLInputObjectType({
+  const CreatePostInput: GraphQLInputObjectType = new GraphQLInputObjectType({
     name: 'CreatePostInput',
     fields: {
       title: { type: new GraphQLNonNull(GraphQLString) },
@@ -161,7 +190,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     },
   });
 
-  const ChangePostInput = new GraphQLInputObjectType({
+  const ChangePostInput: GraphQLInputObjectType = new GraphQLInputObjectType({
     name: 'ChangePostInput',
     fields: {
       title: { type: GraphQLString },
@@ -169,42 +198,64 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
     },
   });
 
-  const Query = new GraphQLObjectType({
+  const Query: GraphQLObjectType = new GraphQLObjectType({
     name: 'RootQueryType',
     fields: {
       users: {
         type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
-        args: {},
-        resolve: async (_parent, _args, context: Context, info: GraphQLResolveInfo) => {
-          const parsed = parseResolveInfo(info);
-          const fields = parsed?.fieldsByTypeName?.User || {};
-          const needUserSubscribedTo = !!fields['userSubscribedTo'];
-          const needSubscribedToUser = !!fields['subscribedToUser'];
+        resolve: async (
+          _parent: unknown,
+          _args: unknown,
+          context: Context,
+          info: GraphQLResolveInfo,
+        ) => {
+          const parsed = parseResolveInfo(info) as ResolveTree;
+          const userFields = parsed.fieldsByTypeName.User;
 
-          const include = {};
+          const needUserSubscribedTo = !!userFields?.userSubscribedTo;
+          const needSubscribedToUser = !!userFields?.subscribedToUser;
+
+          const include: {
+            userSubscribedTo?: boolean;
+            subscribedToUser?: boolean;
+          } = {};
+
           if (needUserSubscribedTo) {
-            Object.assign(include, {
-              userSubscribedTo: true,
-            });
+            include.userSubscribedTo = true;
           }
           if (needSubscribedToUser) {
-            Object.assign(include, {
-              subscribedToUser: true,
-            });
+            include.subscribedToUser = true;
           }
 
-          const users = await prisma.user.findMany({
-            include,
-          });
+          const queryOptions: {
+            include?: {
+              userSubscribedTo?: boolean;
+              subscribedToUser?: boolean;
+            };
+          } = {};
+
+          if (Object.keys(include).length > 0) {
+            queryOptions.include = include;
+          }
+
+          console.log(
+            'Making Prisma query with options:',
+            JSON.stringify(queryOptions, null, 2),
+          );
+
+          const users = (await context.prisma.user.findMany(
+            queryOptions,
+          )) as UserWithRelations[];
 
           const subLoader = context.loaders.subscribedToLoader;
           const userSubLoader = context.loaders.userSubscribedToLoader;
+
           for (const user of users) {
             if (user.subscribedToUser) {
-              subLoader.clear(user.id).prime(user.id, user.subscribedToUser);
+              subLoader.prime(user.id, user.subscribedToUser);
             }
             if (user.userSubscribedTo) {
-              userSubLoader.clear(user.id).prime(user.id, user.userSubscribedTo);
+              userSubLoader.prime(user.id, user.userSubscribedTo);
             }
           }
           return users;
@@ -215,75 +266,145 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
         args: {
           id: { type: new GraphQLNonNull(UUIDType) },
         },
-        resolve: async (_parent, args, context: Context, _info: GraphQLResolveInfo) => {
-          return context.prisma.user.findUnique({
+        resolve: async (
+          _parent: unknown,
+          args: { id: string },
+          context: Context,
+          info: GraphQLResolveInfo,
+        ) => {
+          const parsed = parseResolveInfo(info) as ResolveTree;
+          const userFields = parsed.fieldsByTypeName.User;
+
+          const needUserSubscribedTo = !!userFields?.userSubscribedTo;
+          const needSubscribedToUser = !!userFields?.subscribedToUser;
+
+          const include: {
+            userSubscribedTo?: boolean;
+            subscribedToUser?: boolean;
+          } = {};
+
+          include.userSubscribedTo = needUserSubscribedTo;
+          include.subscribedToUser = needSubscribedToUser;
+
+          const queryOptions: {
+            where: { id: string };
+            include?: {
+              userSubscribedTo?: boolean;
+              subscribedToUser?: boolean;
+            };
+          } = {
             where: { id: args.id },
-          });
+          };
+
+          if (Object.keys(include).length > 0) {
+            queryOptions.include = include;
+          }
+
+          const user = (await context.prisma.user.findUnique(
+            queryOptions,
+          )) as UserWithRelations | null;
+
+          if (user) {
+            if (user.subscribedToUser) {
+              context.loaders.subscribedToLoader.prime(user.id, user.subscribedToUser);
+            }
+            if (user.userSubscribedTo) {
+              context.loaders.userSubscribedToLoader.prime(
+                user.id,
+                user.userSubscribedTo,
+              );
+            }
+          }
+          return user;
         },
       },
       posts: {
         type: new GraphQLList(PostType),
-        resolve: async () => prisma.post.findMany({ include: { author: true } }),
+        resolve: async () =>
+          prisma.post.findMany({ include: { author: true } }) as Promise<
+            PostWithRelations[]
+          >,
       },
       post: {
         type: PostType,
         args: { id: { type: new GraphQLNonNull(UUIDType) } },
-        resolve: async (_p, args) =>
-          prisma.post.findUnique({ where: { id: args.id }, include: { author: true } }),
+        resolve: async (_parent: unknown, args: { id: string }) =>
+          prisma.post.findUnique({
+            where: { id: args.id },
+            include: { author: true },
+          }) as Promise<PostWithRelations | null>,
       },
       profiles: {
         type: new GraphQLList(ProfileType),
         resolve: async () =>
-          prisma.profile.findMany({ include: { memberType: true, user: true } }),
+          prisma.profile.findMany({
+            include: { memberType: true, user: true },
+          }) as Promise<ProfileWithRelations[]>,
       },
       profile: {
         type: ProfileType,
         args: { id: { type: new GraphQLNonNull(UUIDType) } },
-        resolve: async (_parent, args) =>
+        resolve: async (_parent: unknown, args: { id: string }) =>
           prisma.profile.findUnique({
             where: { id: args.id },
             include: { memberType: true, user: true },
-          }),
+          }) as Promise<ProfileWithRelations | null>,
       },
       memberTypes: {
-        type: new GraphQLList(MemberType),
+        type: new GraphQLList(MemberTypeSchema),
         resolve: async () => prisma.memberType.findMany(),
       },
       memberType: {
-        type: MemberType,
+        type: MemberTypeSchema,
         args: { id: { type: new GraphQLNonNull(UUIDType) } },
-        resolve: async (_p, args) =>
+        resolve: async (_parent: unknown, args: { id: string }) =>
           prisma.memberType.findUnique({ where: { id: args.id } }),
       },
     },
   });
 
-  const Mutation = new GraphQLObjectType({
+  const Mutation: GraphQLObjectType = new GraphQLObjectType({
     name: 'Mutation',
     fields: {
       createUser: {
         type: new GraphQLNonNull(UserType),
         args: { dto: { type: new GraphQLNonNull(CreateUserInput) } },
-        resolve: (_parent, { dto }) => prisma.user.create({ data: dto }),
+        resolve: (_parent: unknown, args: { dto: { name: string; balance: number } }) =>
+          prisma.user.create({ data: args.dto }),
       },
       changeUser: {
         type: new GraphQLNonNull(UserType),
-        args: { dto: { type: new GraphQLNonNull(ChangeUserInput) } },
-        resolve: (_parent, { id, dto }) =>
-          prisma.user.update({ where: { id }, data: dto }),
+        args: {
+          id: { type: new GraphQLNonNull(UUIDType) },
+          dto: { type: new GraphQLNonNull(ChangeUserInput) },
+        },
+        resolve: (
+          _parent: unknown,
+          args: { id: string; dto: Partial<{ name: string; balance: number }> },
+        ) => prisma.user.update({ where: { id: args.id }, data: args.dto }),
       },
       deleteUser: {
         type: new GraphQLNonNull(GraphQLString),
         args: { id: { type: new GraphQLNonNull(UUIDType) } },
-        resolve: async (_parent, { id }) => {
-          await prisma.user.delete({ where: { id } });
+        resolve: async (_parent: unknown, args: { id: string }) => {
+          await prisma.user.delete({ where: { id: args.id } });
           return 'OK';
         },
       },
       createProfile: {
         type: new GraphQLNonNull(ProfileType),
         args: { dto: { type: new GraphQLNonNull(CreateProfileInput) } },
-        resolve: (__parent, { dto }) => prisma.profile.create({ data: dto }),
+        resolve: (
+          _parent: unknown,
+          args: {
+            dto: {
+              isMale: boolean;
+              yearOfBirth: number;
+              memberTypeId: string;
+              userId: string;
+            };
+          },
+        ) => prisma.profile.create({ data: args.dto }),
       },
       changeProfile: {
         type: new GraphQLNonNull(ProfileType),
@@ -291,21 +412,33 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
           id: { type: new GraphQLNonNull(UUIDType) },
           dto: { type: new GraphQLNonNull(ChangeProfileInput) },
         },
-        resolve: (__parent, { id, dto }) =>
-          prisma.profile.update({ where: { id }, data: dto }),
+        resolve: (
+          _parent: unknown,
+          args: {
+            id: string;
+            dto: Partial<{
+              isMale: boolean;
+              yearOfBirth: number;
+              memberTypeId: string;
+            }>;
+          },
+        ) => prisma.profile.update({ where: { id: args.id }, data: args.dto }),
       },
       deleteProfile: {
         type: new GraphQLNonNull(GraphQLString),
         args: { id: { type: new GraphQLNonNull(UUIDType) } },
-        resolve: async (__parent, { id }) => {
-          await prisma.profile.delete({ where: { id } });
+        resolve: async (_parent: unknown, args: { id: string }) => {
+          await prisma.profile.delete({ where: { id: args.id } });
           return 'OK';
         },
       },
       createPost: {
         type: new GraphQLNonNull(PostType),
         args: { dto: { type: new GraphQLNonNull(CreatePostInput) } },
-        resolve: (__parent, { dto }) => prisma.post.create({ data: dto }),
+        resolve: (
+          _parent: unknown,
+          args: { dto: { title: string; content: string; authorId: string } },
+        ) => prisma.post.create({ data: args.dto }),
       },
       changePost: {
         type: new GraphQLNonNull(PostType),
@@ -313,14 +446,16 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
           id: { type: new GraphQLNonNull(UUIDType) },
           dto: { type: new GraphQLNonNull(ChangePostInput) },
         },
-        resolve: (__parent, { id, dto }) =>
-          prisma.post.update({ where: { id }, data: dto }),
+        resolve: (
+          _parent: unknown,
+          args: { id: string; dto: Partial<{ title: string; content: string }> },
+        ) => prisma.post.update({ where: { id: args.id }, data: args.dto }),
       },
       deletePost: {
         type: new GraphQLNonNull(GraphQLString),
         args: { id: { type: new GraphQLNonNull(UUIDType) } },
-        resolve: async (__parent, { id }) => {
-          await prisma.post.delete({ where: { id } });
+        resolve: async (_parent: unknown, args: { id: string }) => {
+          await prisma.post.delete({ where: { id: args.id } });
           return 'OK';
         },
       },
@@ -330,9 +465,9 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
           userId: { type: new GraphQLNonNull(UUIDType) },
           authorId: { type: new GraphQLNonNull(UUIDType) },
         },
-        resolve: async (__parent, { userId, authorId }) => {
+        resolve: async (_parent: unknown, args: { userId: string; authorId: string }) => {
           await prisma.subscribersOnAuthors.create({
-            data: { subscriberId: userId, authorId },
+            data: { subscriberId: args.userId, authorId: args.authorId },
           });
           return 'OK';
         },
@@ -343,9 +478,14 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
           userId: { type: new GraphQLNonNull(UUIDType) },
           authorId: { type: new GraphQLNonNull(UUIDType) },
         },
-        resolve: async (__parent, { userId, authorId }) => {
+        resolve: async (_parent: unknown, args: { userId: string; authorId: string }) => {
           await prisma.subscribersOnAuthors.delete({
-            where: { subscriberId_authorId: { subscriberId: userId, authorId } },
+            where: {
+              subscriberId_authorId: {
+                subscriberId: args.userId,
+                authorId: args.authorId,
+              },
+            },
           });
           return 'OK';
         },
@@ -368,10 +508,10 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
       },
     },
     async handler(req) {
-      const subscribedToLoader = new DataLoader<string, unknown[]>((keys) =>
+      const subscribedToLoader = new DataLoader<string, User[]>((keys) =>
         batchSubscribedTo(prisma, keys),
       );
-      const userSubscribedToLoader = new DataLoader<string, unknown[]>((keys) =>
+      const userSubscribedToLoader = new DataLoader<string, User[]>((keys) =>
         batchUserSubscribedTo(prisma, keys),
       );
 
@@ -380,12 +520,25 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
         loaders: { subscribedToLoader, userSubscribedToLoader },
       };
 
-      const result = await graphql({
+      const source = String(req.body.query ?? '');
+      let document: DocumentNode;
+      try {
+        document = parse(source);
+      } catch (err) {
+        return { errors: [err] };
+      }
+
+      const validationErrors = validate(schema, document, [depthLimit(5)]);
+
+      if (validationErrors.length > 0) {
+        return { errors: validationErrors };
+      }
+
+      const result = await execute({
         schema,
-        source: req.body.query,
+        document,
         variableValues: req.body.variables,
         contextValue: context,
-        validationRules: [depthLimit(5)],
       });
       return result;
     },
