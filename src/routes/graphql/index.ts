@@ -17,7 +17,14 @@ import {
   GraphQLInputObjectType,
   GraphQLEnumType,
 } from 'graphql';
-import { PrismaClient, User, Profile, Post, MemberType } from '@prisma/client';
+import {
+  PrismaClient,
+  User,
+  Profile,
+  Post,
+  MemberType,
+  SubscribersOnAuthors,
+} from '@prisma/client';
 import { UUIDType } from './types/uuid.js';
 import { parseResolveInfo, ResolveTree } from 'graphql-parse-resolve-info';
 import DataLoader from 'dataloader';
@@ -35,9 +42,9 @@ type Context = {
 };
 
 type UserWithRelations = User & {
-  subscribedToUser?: User[];
-  userSubscribedTo?: User[];
-  profile?: Profile | null;
+  subscribedToUser?: (SubscribersOnAuthors & { subscriber: User })[];
+  userSubscribedTo?: (SubscribersOnAuthors & { author: User })[];
+  profile?: (Profile & { memberType?: MemberType }) | null;
   posts?: Post[];
 };
 
@@ -48,6 +55,27 @@ type ProfileWithRelations = Profile & {
 
 type PostWithRelations = Post & {
   author?: User | null;
+};
+
+type UserIncludeConfig = {
+  userSubscribedTo?: {
+    include: {
+      author: boolean;
+    };
+  };
+  subscribedToUser?: {
+    include: {
+      subscriber: boolean;
+    };
+  };
+  posts?: boolean;
+  profile?:
+    | boolean
+    | {
+        include: {
+          memberType: boolean;
+        };
+      };
 };
 
 async function batchSubscribedToUser(
@@ -200,7 +228,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
         type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
         resolve: async (parent: UserWithRelations, _args: unknown, context: Context) => {
           if (parent.userSubscribedTo) {
-            return parent.userSubscribedTo;
+            return parent.userSubscribedTo.map((rel) => rel.author);
           }
           return context.loaders.subscribedToUserLoader.load(parent.id);
         },
@@ -209,7 +237,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
         type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(UserType))),
         resolve: async (parent: UserWithRelations, _args: unknown, context: Context) => {
           if (parent.subscribedToUser) {
-            return parent.subscribedToUser;
+            return parent.subscribedToUser.map((rel) => rel.subscriber);
           }
           return context.loaders.userSubscribedToLoader.load(parent.id);
         },
@@ -330,21 +358,20 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
       const parsedInfo = parseResolveInfo(info) as ResolveTree;
       if (!parsedInfo) return false;
 
-      let current: ResolveTree = parsedInfo;
+      let current: ResolveTree | undefined = parsedInfo;
 
       for (const field of path) {
         if (!current.fieldsByTypeName) return false;
 
-        for (const typeName of Object.keys(current.fieldsByTypeName)) {
-          const typeFields = current.fieldsByTypeName[typeName] as Record<
-            string,
-            ResolveTree
-          >;
-          if (typeFields && field in typeFields) {
-            current = typeFields[field];
-            break;
-          }
+        const typeFields = Object.values(current.fieldsByTypeName).find(
+          (fields) => field in fields,
+        ) as Record<string, ResolveTree> | undefined;
+
+        if (!typeFields || !(field in typeFields)) {
+          return false;
         }
+
+        current = typeFields[field];
       }
 
       return true;
@@ -380,24 +407,21 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
             'memberType',
           ]);
 
-          const include: {
-            userSubscribedTo?: boolean;
-            subscribedToUser?: boolean;
-            posts?: boolean;
-            profile?:
-              | boolean
-              | {
-                  include?: {
-                    memberType?: boolean;
-                  };
-                };
-          } = {};
+          const include: Partial<UserIncludeConfig> = {};
 
           if (needUserSubscribedTo) {
-            include.userSubscribedTo = true;
+            include.userSubscribedTo = {
+              include: {
+                author: true,
+              },
+            };
           }
           if (needSubscribedToUser) {
-            include.subscribedToUser = true;
+            include.subscribedToUser = {
+              include: {
+                subscriber: true,
+              },
+            };
           }
           if (needPosts) {
             include.posts = true;
@@ -415,18 +439,7 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
           }
 
           const queryOptions: {
-            include?: {
-              userSubscribedTo?: boolean;
-              subscribedToUser?: boolean;
-              posts?: boolean;
-              profile?:
-                | boolean
-                | {
-                    include?: {
-                      memberType?: boolean;
-                    };
-                  };
-            };
+            include?: Partial<UserIncludeConfig>;
           } = {};
 
           if (Object.keys(include).length > 0) {
@@ -440,10 +453,8 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
           if (needUserSubscribedTo) {
             users.forEach((user) => {
               if (user.userSubscribedTo) {
-                context.loaders.subscribedToUserLoader.prime(
-                  user.id,
-                  user.userSubscribedTo,
-                );
+                const authors = user.userSubscribedTo.map((rel) => rel.author);
+                context.loaders.subscribedToUserLoader.prime(user.id, authors);
               }
             });
           }
@@ -451,10 +462,8 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
           if (needSubscribedToUser) {
             users.forEach((user) => {
               if (user.subscribedToUser) {
-                context.loaders.userSubscribedToLoader.prime(
-                  user.id,
-                  user.subscribedToUser,
-                );
+                const subscribers = user.subscribedToUser.map((rel) => rel.subscriber);
+                context.loaders.userSubscribedToLoader.prime(user.id, subscribers);
               }
             });
           }
@@ -515,24 +524,21 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
             'memberType',
           ]);
 
-          const include: {
-            userSubscribedTo?: boolean;
-            subscribedToUser?: boolean;
-            posts?: boolean;
-            profile?:
-              | boolean
-              | {
-                  include?: {
-                    memberType?: boolean;
-                  };
-                };
-          } = {};
+          const include: Partial<UserIncludeConfig> = {};
 
           if (needUserSubscribedTo) {
-            include.userSubscribedTo = true;
+            include.userSubscribedTo = {
+              include: {
+                author: true,
+              },
+            };
           }
           if (needSubscribedToUser) {
-            include.subscribedToUser = true;
+            include.subscribedToUser = {
+              include: {
+                subscriber: true,
+              },
+            };
           }
           if (needPosts) {
             include.posts = true;
@@ -551,21 +557,14 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
 
           const queryOptions: {
             where: { id: string };
-            include?: {
-              userSubscribedTo?: boolean;
-              subscribedToUser?: boolean;
-              posts?: boolean;
-              profile?:
-                | boolean
-                | {
-                    include: {
-                      memberType?: boolean;
-                    };
-                  };
-            };
+            include?: Partial<UserIncludeConfig>;
           } = {
             where: { id: args.id },
           };
+
+          if (Object.keys(include).length > 0) {
+            queryOptions.include = include;
+          }
 
           const user = (await context.prisma.user.findUnique(
             queryOptions,
@@ -573,16 +572,12 @@ const plugin: FastifyPluginAsyncTypebox = async (fastify) => {
 
           if (user) {
             if (needUserSubscribedTo && user.userSubscribedTo) {
-              context.loaders.subscribedToUserLoader.prime(
-                user.id,
-                user.userSubscribedTo,
-              );
+              const authors = user.userSubscribedTo.map((rel) => rel.author);
+              context.loaders.subscribedToUserLoader.prime(user.id, authors);
             }
             if (needSubscribedToUser && user.subscribedToUser) {
-              context.loaders.userSubscribedToLoader.prime(
-                user.id,
-                user.subscribedToUser,
-              );
+              const subscribers = user.subscribedToUser.map((rel) => rel.subscriber);
+              context.loaders.userSubscribedToLoader.prime(user.id, subscribers);
             }
             if (needPosts && user.posts) {
               context.loaders.userPostsLoader.prime(user.id, user.posts);
