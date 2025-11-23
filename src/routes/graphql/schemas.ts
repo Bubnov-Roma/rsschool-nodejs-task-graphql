@@ -1,4 +1,7 @@
 import { Type } from '@fastify/type-provider-typebox';
+import { GraphQLSchema } from 'graphql';
+import { Query } from './resolvers/query.js';
+import { Mutation } from './resolvers/mutation.js';
 
 export const gqlResponseSchema = Type.Partial(
   Type.Object({
@@ -18,3 +21,10 @@ export const createGqlResponseSchema = {
     },
   ),
 };
+
+export function createGraphQLSchema(): GraphQLSchema {
+  return new GraphQLSchema({
+    query: Query,
+    mutation: Mutation,
+  });
+}
